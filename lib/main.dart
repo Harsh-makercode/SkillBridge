@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-
+import 'services/serverpod_service.dart';
 void main() {
   runApp(const SkillBridgeApp());
 }
@@ -55,7 +55,7 @@ class SkillBridgeApp extends StatelessWidget {
         cardTheme: CardThemeData(
           color: surfaceDark,
           elevation: 2,
-          shadowColor: Colors.black.withOpacity(0.25),
+          shadowColor: Colors.black.withValues(alpha: 0.25),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(20),
           ),
@@ -302,18 +302,35 @@ Widget primaryButton({
   required String text,
   required VoidCallback onPressed,
   IconData? icon,
+  bool isLoading = false,
 }) {
   return SizedBox(
     width: double.infinity,
     height: 52,
     child: FilledButton.icon(
-      onPressed: onPressed,
-      icon: icon == null ? const SizedBox.shrink() : Icon(icon),
-      label: Text(text, style: const TextStyle(fontWeight: FontWeight.w700)),
+      onPressed: isLoading ? null : onPressed,
+      icon: isLoading
+          ? const SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: Colors.white,
+              ),
+            )
+          : icon == null
+              ? const SizedBox.shrink()
+              : Icon(icon),
+      label: Text(
+        isLoading ? 'Please wait...' : text,
+        style: const TextStyle(fontWeight: FontWeight.w700),
+      ),
       style: FilledButton.styleFrom(
         backgroundColor: primary,
         foregroundColor: Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(15),
+        ),
       ),
     ),
   );
@@ -381,12 +398,12 @@ class WelcomeScreen extends StatelessWidget {
                     height: 112,
                     width: 112,
                     decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.10),
+                      color: Colors.white.withValues(alpha: 0.10),
                       borderRadius: BorderRadius.circular(32),
                       border: Border.all(color: Colors.white24),
                       boxShadow: [
                         BoxShadow(
-                          color: primary.withOpacity(0.25),
+                          color: primary.withValues(alpha: 0.25),
                           blurRadius: 35,
                           spreadRadius: 2,
                         ),
@@ -505,7 +522,7 @@ class AuthScreen extends StatefulWidget {
 class _AuthScreenState extends State<AuthScreen> {
   late bool isLogin;
   bool obscurePassword = true;
-
+  bool isSubmitting = false;
   final nameController = TextEditingController();
   final emailController = TextEditingController();
   final passwordController = TextEditingController();
@@ -524,51 +541,152 @@ class _AuthScreenState extends State<AuthScreen> {
     super.dispose();
   }
 
-  void submit() {
-    final email = emailController.text.trim();
-    final password = passwordController.text.trim();
-    var name = nameController.text.trim();
+  
 
+Future<void> submit() async {
+    if (isSubmitting) return;
+
+    final email = emailController.text.trim();
+    final password = passwordController.text;
+    final name = nameController.text.trim();
+
+    // Validate required fields before starting the request.
     if (email.isEmpty || password.isEmpty || (!isLogin && name.isEmpty)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please fill all required fields.')),
+        const SnackBar(
+          content: Text('Please fill all required fields.'),
+        ),
       );
       return;
     }
-    if (!email.contains('@') || password.length < 6) {
+
+    if (!email.contains('@') || password.length < 8) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-            content: Text('Enter a valid email and password (6+ characters).')),
+          content: Text(
+            'Enter a valid email and password (minimum 8 characters).',
+          ),
+        ),
       );
       return;
     }
 
-    final key = email.toLowerCase();
+    setState(() {
+      isSubmitting = true;
+    });
 
-    if (!isLogin) {
-      // Signup: remember the name the user typed.
-      registeredNames[key] = name;
-    } else {
-      // Login: use the saved name, or build one from the email
-      // with digits and symbols removed (harsh123 -> Harsh).
-      final saved = registeredNames[key];
-      if (saved != null) {
-        name = saved;
+    try {
+      // Initialize the Serverpod session.
+      await ServerpodService.initialize();
+
+      if (isLogin) {
+        // Email + password login.
+        await ServerpodService.login(
+          email: email,
+          password: password,
+        );
       } else {
-        final letters =
-            email.split('@').first.replaceAll(RegExp(r'[^A-Za-z]'), '');
-        name = letters.isEmpty
-            ? 'Student'
-            : letters[0].toUpperCase() + letters.substring(1).toLowerCase();
+        // Start email registration and request an OTP.
+        final requestId = await ServerpodService.startRegistration(
+          email: email,
+        );
+
+        if (!mounted) return;
+
+        final codeController = TextEditingController();
+
+        final code = await showDialog<String>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogContext) {
+            return AlertDialog(
+              title: const Text('Verify your email'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('Enter the verification code sent to $email.'),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: codeController,
+                    keyboardType: TextInputType.text,
+                    decoration: const InputDecoration(
+                      hintText: 'Verification code',
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton(
+                  onPressed: () {
+                    Navigator.pop(
+                      dialogContext,
+                      codeController.text.trim(),
+                    );
+                  },
+                  child: const Text('Verify'),
+                ),
+              ],
+            );
+          },
+        );
+
+        codeController.dispose();
+
+        // Cancelled or empty OTP: leave submit through finally.
+        if (code == null || code.isEmpty) return;
+
+        final registrationToken =
+            await ServerpodService.verifyRegistrationCode(
+          accountRequestId: requestId,
+          verificationCode: code,
+        );
+
+        await ServerpodService.finishRegistration(
+          registrationToken: registrationToken,
+          password: password,
+        );
+
+        // Keep the signup name for later login during this app session.
+        registeredNames[email] = name;
+      }
+
+      if (!mounted) return;
+
+      final student = Student(
+        name: isLogin
+            ? (registeredNames[email] ?? email.split('@').first)
+            : name,
+        email: email,
+      );
+
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(
+          builder: (_) => MainScreen(student: student),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Authentication failed: $e'),
+        ),
+      );
+    } finally {
+      // Always restore the button after success, failure, or OTP cancellation.
+      if (mounted) {
+        setState(() {
+          isSubmitting = false;
+        });
       }
     }
-
-    final student = Student(name: name, email: email);
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(builder: (_) => MainScreen(student: student)),
-    );
   }
+
 
   @override
   Widget build(BuildContext context) {
@@ -591,7 +709,7 @@ class _AuthScreenState extends State<AuthScreen> {
                     height: 76,
                     width: 76,
                     decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.16),
+                      color: Colors.white.withValues(alpha: 0.16),
                       borderRadius: BorderRadius.circular(24),
                       border: Border.all(color: Colors.white24),
                     ),
@@ -620,7 +738,7 @@ class _AuthScreenState extends State<AuthScreen> {
                       borderRadius: BorderRadius.circular(26),
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.black.withOpacity(0.18),
+                          color: Colors.black.withValues(alpha: 0.18),
                           blurRadius: 28,
                           offset: const Offset(0, 12),
                         ),
@@ -680,8 +798,10 @@ class _AuthScreenState extends State<AuthScreen> {
                             hintText: 'At least 6 characters',
                             prefixIcon: const Icon(Icons.lock_outline),
                             suffixIcon: IconButton(
-                              onPressed: () => setState(
-                                  () => obscurePassword = !obscurePassword),
+                              onPressed: isSubmitting
+                                  ? null
+                                  : () => setState(
+                                        () => obscurePassword = !obscurePassword),
                               icon: Icon(obscurePassword
                                   ? Icons.visibility_outlined
                                   : Icons.visibility_off_outlined),
@@ -693,11 +813,14 @@ class _AuthScreenState extends State<AuthScreen> {
                           text: isLogin ? 'Login' : 'Create account',
                           onPressed: submit,
                           icon: Icons.arrow_forward_rounded,
+                          isLoading: isSubmitting,
                         ),
                         const SizedBox(height: 12),
                         Center(
                           child: TextButton(
-                            onPressed: () => setState(() => isLogin = !isLogin),
+                            onPressed: isSubmitting
+                                ? null
+                                : () => setState(() => isLogin = !isLogin),
                             child: Text(isLogin
                                 ? "Don't have an account? Sign up"
                                 : 'Already have an account? Login'),
@@ -858,7 +981,7 @@ class _HomeTabState extends State<HomeTab> {
               ),
               boxShadow: [
                 BoxShadow(
-                    color: primary.withOpacity(0.22),
+                    color: primary.withValues(alpha: 0.22),
                     blurRadius: 18,
                     offset: const Offset(0, 8))
               ],
@@ -1665,7 +1788,7 @@ class CareerTab extends StatelessWidget {
                           height: 55,
                           width: 55,
                           decoration: BoxDecoration(
-                            color: color.withOpacity(0.12),
+                            color: color.withValues(alpha: 0.12),
                             borderRadius: BorderRadius.circular(17),
                           ),
                           child: Icon(career['icon'] as IconData,
@@ -1722,7 +1845,7 @@ class CareerDetailScreen extends StatelessWidget {
             Container(
               padding: const EdgeInsets.all(22),
               decoration: BoxDecoration(
-                color: color.withOpacity(0.12),
+                color: color.withValues(alpha: 0.12),
                 borderRadius: BorderRadius.circular(22),
               ),
               child: Row(
